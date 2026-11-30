@@ -1,0 +1,122 @@
+# Authored for the sealed build: upstream log4j 1.2.x has no GitHub Actions CI.
+# Mirrors the project's own build (INSTALL: "mvn package" with Maven 2/3) and
+# its own test suite: the pom's antrun "runAll" execution, which runs the
+# tests/build.xml "runAll" Ant target (regression + longUnit) during "test".
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated tests/build.xml target names (e.g. "Core SocketServer Socket"); empty runs the full suite'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MAVEN_VERSION: 3.6.3
+      ANT_VERSION: 1.9.14
+      ZULU_JDK: zulu7.56.0.11-ca-jdk7.0.352-linux_x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache JDK, Maven and Ant distributions
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/tools
+          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ env.ZULU_JDK }}-maven-${{ env.MAVEN_VERSION }}-ant-${{ env.ANT_VERSION }}
+
+      - name: Download Zulu JDK 7, Maven and Ant (last releases that run on Java 7)
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ${{ runner.temp }}/tools
+          curl -fsSL -o ${{ runner.temp }}/tools/${ZULU_JDK}.tar.gz "https://cdn.azul.com/zulu/bin/${ZULU_JDK}.tar.gz"
+          curl -fsSL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" | tar -xz -C ${{ runner.temp }}/tools
+          curl -fsSL "https://archive.apache.org/dist/ant/binaries/apache-ant-${ANT_VERSION}-bin.tar.gz" | tar -xz -C ${{ runner.temp }}/tools
+
+      # source/target 1.4; JDK 7 is the newest JDK whose javac still accepts
+      # the 1.1-1.4 source/target levels the main and test builds use.
+      # setup-java's zulu resolver no longer lists Java 7, so install the Azul tarball.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: jdkfile
+          jdkFile: ${{ runner.temp }}/tools/${{ env.ZULU_JDK }}.tar.gz
+          java-version: '7.0.352'
+          architecture: x64
+          cache: maven
+
+      - name: Configure tools
+        run: |
+          echo "${{ runner.temp }}/tools/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+          echo "${{ runner.temp }}/tools/apache-ant-${ANT_VERSION}/bin" >> "$GITHUB_PATH"
+          # --noconfig below keeps the runner's /etc/ant.conf from pointing ANT_HOME at the system Ant 1.10 (Java 8+).
+          echo "ANT_HOME=${{ runner.temp }}/tools/apache-ant-${ANT_VERSION}" >> "$GITHUB_ENV"
+          export ANT_HOME="${{ runner.temp }}/tools/apache-ant-${ANT_VERSION}"
+          # The pom declares the dead java.net repository; route every lookup to Maven Central.
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>central-mirror</id>
+                <mirrorOf>*</mirrorOf>
+                <url>https://repo.maven.apache.org/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+          export PATH="${{ runner.temp }}/tools/apache-maven-${MAVEN_VERSION}/bin:${{ runner.temp }}/tools/apache-ant-${ANT_VERSION}/bin:$PATH"
+          java -version
+          mvn -v
+          ant --noconfig -version
+
+      - name: Build and test
+        env:
+          MAVEN_OPTS: -Dhttps.protocols=TLSv1.2 -Xmx1g
+        run: |
+          set -o pipefail
+          ANT_PROPS="-Dlog4j.jar=$PWD/target/classes -Dproject.lib.home=$PWD/target -Dm2_repo=$HOME/.m2/repository"
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            # Compile main + test classes and assemble the bundle jar without the antrun runAll execution,
+            # then run only the selected tests/build.xml targets.
+            mvn -B -e -Dmaven.site.skip=true process-test-classes bundle:bundle 2>&1 | tee build.log
+            (cd tests && ant --noconfig $ANT_PROPS ${{ inputs.test-filter }}) 2>&1 | tee -a build.log
+          else
+            # Full build: compile, the tests/build.xml runAll suite (antrun, test phase), bundle jar,
+            # javadoc/source jars and assembly. The site is skipped (documentation only).
+            mvn -B -e -Dmaven.site.skip=true clean verify 2>&1 | tee build.log
+            # Upstream tests/build.xml targets for the net appenders that runAll does not reference.
+            (cd tests && ant --noconfig $ANT_PROPS Socket Syslog) 2>&1 | tee -a build.log
+          fi
+
+      - name: Test summary
+        if: always() && hashFiles('build.log') != ''
+        run: |
+          echo "==================== TEST SUMMARY ===================="
+          awk '
+            /\[junit\] Testsuite: / { sub(/.*Testsuite: /, ""); suite=$0; want=1; next }
+            want && /\[junit\] Tests run: / {
+              line=$0; sub(/.*Tests run: /, "", line)
+              split(line, p, /, /)
+              r=p[1]; f=p[2]; e=p[3]; sub(/Failures: /, "", f); sub(/Errors: /, "", e)
+              printf "  %-60s run=%d failures=%d errors=%d\n", suite, r, f, e
+              tr+=r; tf+=f; te+=e; ns++; want=0
+            }
+            END {
+              printf "Suites: %d  Tests run: %d  Passed: %d  Failures: %d  Errors: %d  Skipped: 0\n", ns, tr, tr-tf-te, tf, te
+            }' build.log
+          echo "Skipped/not run (JUnit 3.8 has no per-test skips):"
+          echo "  NTEventLogAppender target (org.apache.log4j.nt.NTEventLogAppenderTest): upstream tests/build.xml runs it only if=\"is-windows\"; it needs the native NTEventLogAppender.dll and the Windows event log"
+          echo "  org.apache.log4j.varia.ErrorHandlerTestCase.test2: excluded in source (renamed disabledTest2); PropertyConfigurator errorhandler refs are never parsed (missing '.' separator), so it only passed by reading test1's leftover output/temp"
+          echo "======================================================"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: log4j-jar
+          path: target/log4j-1.2.17.jar
+          if-no-files-found: error
